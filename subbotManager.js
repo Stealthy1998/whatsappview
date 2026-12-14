@@ -78,43 +78,32 @@ function listAllowedSubBots() {
   return loadAllowedNumbers();
 }
 
-function extractViewOnceMedia(messageObj) {
-  if (!messageObj) return null;
-
-  const unwrapped =
-    messageObj.viewOnceMessage?.message ||
-    messageObj.viewOnceMessageV2?.message ||
-    messageObj.viewOnceMessageV2Extension?.message ||
-    messageObj.ephemeralMessage?.message ||
-    messageObj;
-
-  if (unwrapped.imageMessage?.viewOnce) {
-    return { mediaMessage: unwrapped.imageMessage, type: 'image', fullMessage: { message: unwrapped } };
+function unwrapMessage(messageObj) {
+  let curr = messageObj;
+  const visited = new Set();
+  while (curr && typeof curr === 'object' && !visited.has(curr)) {
+    visited.add(curr);
+    curr =
+      curr.viewOnceMessage?.message ||
+      curr.viewOnceMessageV2?.message ||
+      curr.viewOnceMessageV2Extension?.message ||
+      curr.ephemeralMessage?.message ||
+      curr.documentWithCaptionMessage?.message ||
+      null;
   }
-  if (unwrapped.videoMessage?.viewOnce) {
-    return { mediaMessage: unwrapped.videoMessage, type: 'video', fullMessage: { message: unwrapped } };
-  }
-  if (
-    messageObj.viewOnceMessage?.message?.imageMessage ||
-    messageObj.viewOnceMessageV2?.message?.imageMessage ||
-    messageObj.viewOnceMessageV2Extension?.message?.imageMessage
-  ) {
-    return { mediaMessage: unwrapped.imageMessage, type: 'image', fullMessage: { message: unwrapped } };
-  }
-  if (
-    messageObj.viewOnceMessage?.message?.videoMessage ||
-    messageObj.viewOnceMessageV2?.message?.videoMessage ||
-    messageObj.viewOnceMessageV2Extension?.message?.videoMessage
-  ) {
-    return { mediaMessage: unwrapped.videoMessage, type: 'video', fullMessage: { message: unwrapped } };
-  }
-
-  return null;
+  return curr || {};
 }
 
-function hasDownloadableSource(mediaMessage) {
-  if (!mediaMessage) return false;
-  return Boolean(mediaMessage.url || mediaMessage.directPath);
+function extractMediaFromContent(messageObj) {
+  if (!messageObj || typeof messageObj !== 'object') return null;
+  const u = unwrapMessage(messageObj);
+  if (u.videoMessage) {
+    return { type: 'video', cleanMessage: { videoMessage: u.videoMessage } };
+  }
+  if (u.imageMessage) {
+    return { type: 'image', cleanMessage: { imageMessage: u.imageMessage } };
+  }
+  return null;
 }
 
 function isFromTargetUser(msg, sock, targetNumber) {
@@ -178,7 +167,26 @@ async function startSubBot(userId, mainSock = null, notifyChatId = null, owners 
   ensureDirs();
   pairingInProgress.add(num);
 
-  const subViewOnceCache = new Map();
+  const subCache = new Map();
+  const cacheFile = path.join(DATA_DIR, `cache_subbot_${num}.json`);
+
+  try {
+    if (fs.existsSync(cacheFile)) {
+      const saved = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      for (const [k, v] of Object.entries(saved || {})) {
+        if (k && v && v.msg) subCache.set(k, v);
+      }
+    }
+  } catch (_) {}
+
+  function saveSubCache() {
+    try {
+      const obj = {};
+      for (const [k, v] of subCache.entries()) obj[k] = v;
+      fs.writeFileSync(cacheFile, JSON.stringify(obj));
+    } catch (_) {}
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
 
   const sock = makeWASocket({
@@ -235,7 +243,7 @@ async function startSubBot(userId, mainSock = null, notifyChatId = null, owners 
 
       if (mainSock && notifyChatId) {
         await mainSock.sendMessage(notifyChatId, {
-          text: `✅ *SUB-BOT CONECTADO* (\`${num}\`)\n\nAnti View Once activo: reacciona con cualquier emoji a una foto o video temporal y te llegara a tu DM.`,
+          text: `✅ *SUB-BOT CONECTADO* (\`${num}\`)\n\nReacciona o responde con texto en silencio: el archivo llega directo a tu DM.`,
         });
       }
     } else if (connection === 'close') {
@@ -260,67 +268,85 @@ async function startSubBot(userId, mainSock = null, notifyChatId = null, owners 
     }
   });
 
+  async function sendSilentlyToSubOwner(targetMsg, label) {
+    if (!targetMsg?.message) return;
+    const media = extractMediaFromContent(targetMsg.message);
+    if (!media) return;
+
+    const dmJid = `${num}@s.whatsapp.net`;
+    const downloadPayload = { key: targetMsg.key, message: media.cleanMessage };
+
+    try {
+      const buffer = await downloadMediaMessage(
+        downloadPayload,
+        'buffer',
+        {},
+        {
+          logger: pino({ level: 'silent' }),
+          reuploadRequest: sock.updateMediaMessage,
+        }
+      );
+
+      if (media.type === 'video') {
+        await sock.sendMessage(dmJid, {
+          video: buffer,
+          caption: `🎥 *Recuperado en silencio (${label})*`,
+        });
+      } else {
+        await sock.sendMessage(dmJid, {
+          image: buffer,
+          caption: `📸 *Recuperado en silencio (${label})*`,
+        });
+      }
+    } catch (_) {}
+  }
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (!Array.isArray(messages)) return;
+    if (type !== 'notify' && type !== 'append') return;
 
     for (const msg of messages) {
       if (!msg?.message) continue;
 
       if (msg.message.reactionMessage) {
-        const reaction = msg.message.reactionMessage;
-        const emoji = reaction.text;
-        // Cualquier reaccion no vacia del dueno del sub-bot dispara el envio
-        if (!emoji) continue;
-        if (!isFromTargetUser(msg, sock, num)) continue;
-
-        const targetId = reaction.key?.id;
-        if (!targetId) continue;
-
-        const cached = subViewOnceCache.get(targetId);
-        if (!cached) continue;
-
-        const dmJid = `${num}@s.whatsapp.net`;
-
-        try {
-          const buffer = await downloadMediaMessage(
-            cached.msg,
-            'buffer',
-            {},
-            {
-              logger: pino({ level: 'silent' }),
-              reuploadRequest: sock.updateMediaMessage,
-            }
-          );
-
-          if (cached.extracted.type === 'video') {
-            await sock.sendMessage(dmJid, {
-              video: buffer,
-              caption: `🎥 *View Once recuperado (${emoji})*`,
-            });
-          } else {
-            await sock.sendMessage(dmJid, {
-              image: buffer,
-              caption: `📸 *Foto View Once recuperada (${emoji})*`,
-            });
+        const rx = msg.message.reactionMessage;
+        if (rx.text && isFromTargetUser(msg, sock, num) && rx.key?.id) {
+          const cached = subCache.get(rx.key.id);
+          if (cached?.msg) {
+            await sendSilentlyToSubOwner(cached.msg, rx.text);
           }
-        } catch (err) {
-          await sock.sendMessage(dmJid, {
-            text: `⚠️ Sub-Bot: no se pudo descargar el archivo temporal (${err?.message || 'error'}).`,
-          });
         }
         continue;
       }
 
+      const ctxInfo = msg.message?.extendedTextMessage?.contextInfo;
+      const quotedId = ctxInfo?.stanzaId;
+      const quotedMessage = ctxInfo?.quotedMessage;
+      const body = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+
+      if (quotedId && body && isFromTargetUser(msg, sock, num)) {
+        const cached = subCache.get(quotedId);
+        if (cached?.msg) {
+          await sendSilentlyToSubOwner(cached.msg, body.slice(0, 24));
+        } else if (quotedMessage) {
+          await sendSilentlyToSubOwner(
+            {
+              key: { remoteJid: msg.key.remoteJid, id: quotedId, participant: ctxInfo?.participant },
+              message: quotedMessage,
+            },
+            body.slice(0, 24)
+          );
+        }
+      }
+
       const id = msg?.key?.id;
       if (!id) continue;
-      const extracted = extractViewOnceMedia(msg.message);
-      if (!extracted || !hasDownloadableSource(extracted.mediaMessage)) continue;
-
-      subViewOnceCache.set(id, { msg, extracted, savedAt: Date.now() });
-      if (subViewOnceCache.size > MAX_CACHE_ITEMS) {
-        const oldestKey = subViewOnceCache.keys().next().value;
-        subViewOnceCache.delete(oldestKey);
+      subCache.set(id, { msg, savedAt: Date.now() });
+      while (subCache.size > (MAX_CACHE_ITEMS || 500)) {
+        const oldest = subCache.keys().next().value;
+        subCache.delete(oldest);
       }
+      saveSubCache();
     }
   });
 
