@@ -6,6 +6,8 @@ const {
 } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
+const fs = require('fs');
+const path = require('path');
 
 const {
   OWNER_NUMBER,
@@ -26,64 +28,89 @@ const {
   activeSessions,
 } = require('./subbotManager');
 
-const mainViewOnceCache = new Map();
+const DATA_DIR = path.join(__dirname, 'data');
+const CACHE_FILE = path.join(DATA_DIR, 'messages_cache.json');
+const messageCache = new Map();
 
-function extractViewOnceMedia(messageObj) {
-  if (!messageObj) return null;
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+}
 
-  const unwrapped =
-    messageObj.viewOnceMessage?.message ||
-    messageObj.viewOnceMessageV2?.message ||
-    messageObj.viewOnceMessageV2Extension?.message ||
-    messageObj.ephemeralMessage?.message ||
-    messageObj;
+function trimCache() {
+  const max = MAX_CACHE_ITEMS || 500;
+  while (messageCache.size > max) {
+    const firstKey = messageCache.keys().next().value;
+    messageCache.delete(firstKey);
+  }
+}
 
-  if (unwrapped.imageMessage?.viewOnce) {
-    return { mediaMessage: unwrapped.imageMessage, type: 'image', fullMessage: { message: unwrapped } };
-  }
-  if (unwrapped.videoMessage?.viewOnce) {
-    return { mediaMessage: unwrapped.videoMessage, type: 'video', fullMessage: { message: unwrapped } };
-  }
-  if (
-    messageObj.viewOnceMessage?.message?.imageMessage ||
-    messageObj.viewOnceMessageV2?.message?.imageMessage ||
-    messageObj.viewOnceMessageV2Extension?.message?.imageMessage
-  ) {
-    return { mediaMessage: unwrapped.imageMessage, type: 'image', fullMessage: { message: unwrapped } };
-  }
-  if (
-    messageObj.viewOnceMessage?.message?.videoMessage ||
-    messageObj.viewOnceMessageV2?.message?.videoMessage ||
-    messageObj.viewOnceMessageV2Extension?.message?.videoMessage
-  ) {
-    return { mediaMessage: unwrapped.videoMessage, type: 'video', fullMessage: { message: unwrapped } };
-  }
+function loadCacheFromDisk() {
+  ensureDataDir();
+  try {
+    if (!fs.existsSync(CACHE_FILE)) return;
+    const data = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+    if (data && typeof data === 'object') {
+      for (const [id, item] of Object.entries(data)) {
+        if (id && item && item.msg) messageCache.set(id, item);
+      }
+      trimCache();
+    }
+  } catch (_) {}
+}
 
+function saveCacheToDisk() {
+  ensureDataDir();
+  try {
+    const obj = {};
+    for (const [k, v] of messageCache.entries()) {
+      obj[k] = v;
+    }
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(obj));
+  } catch (_) {}
+}
+
+function unwrapMessage(msgContent) {
+  let curr = msgContent;
+  const seen = new Set();
+  while (curr && typeof curr === 'object' && !seen.has(curr)) {
+    seen.add(curr);
+    curr =
+      curr.viewOnceMessage?.message ||
+      curr.viewOnceMessageV2?.message ||
+      curr.viewOnceMessageV2Extension?.message ||
+      curr.ephemeralMessage?.message ||
+      curr.documentWithCaptionMessage?.message ||
+      null;
+  }
+  return curr || {};
+}
+
+function extractMediaFromContent(msgContent) {
+  if (!msgContent || typeof msgContent !== 'object') return null;
+  const u = unwrapMessage(msgContent);
+  if (u.videoMessage) {
+    return { type: 'video', cleanMessage: { videoMessage: u.videoMessage } };
+  }
+  if (u.imageMessage) {
+    return { type: 'image', cleanMessage: { imageMessage: u.imageMessage } };
+  }
   return null;
 }
 
-function hasDownloadableSource(mediaMessage) {
-  if (!mediaMessage) return false;
-  return Boolean(mediaMessage.url || mediaMessage.directPath);
-}
-
-function saveViewOnceIfValid(msg) {
+function saveAnyMessage(msg) {
   const id = msg?.key?.id;
   if (!id || !msg?.message) return;
 
-  const extracted = extractViewOnceMedia(msg.message);
-  if (!extracted || !hasDownloadableSource(extracted.mediaMessage)) return;
-
-  mainViewOnceCache.set(id, { msg, extracted, savedAt: Date.now() });
-  if (mainViewOnceCache.size > MAX_CACHE_ITEMS) {
-    const oldestKey = mainViewOnceCache.keys().next().value;
-    mainViewOnceCache.delete(oldestKey);
-  }
+  messageCache.set(id, {
+    msg,
+    savedAt: Date.now(),
+  });
+  trimCache();
+  saveCacheToDisk();
 }
 
 function isOwnerMessage(msg, sock) {
   if (msg?.key?.fromMe) return true;
-
   const candidates = [
     msg?.key?.participant,
     msg?.key?.participantAlt,
@@ -92,14 +119,13 @@ function isOwnerMessage(msg, sock) {
     sock?.user?.id,
     sock?.user?.lid,
   ].filter(Boolean);
-
   return candidates.some((jid) => OWNERS.includes(cleanNumber(jid)));
 }
 
 function getSenderNumber(msg, sock) {
   const raw = msg?.key?.fromMe
     ? sock?.user?.id
-    : (msg?.key?.participantAlt || msg?.key?.participant || msg?.key?.remoteJidAlt || msg?.key?.remoteJid);
+    : msg?.key?.participantAlt || msg?.key?.participant || msg?.key?.remoteJidAlt || msg?.key?.remoteJid;
   return cleanNumber(raw);
 }
 
@@ -112,29 +138,19 @@ function resolveTargetNumber(msg, args) {
   return '';
 }
 
-async function handleMainReaction(reactionMsg, sock) {
-  const reaction = reactionMsg?.message?.reactionMessage;
-  if (!reaction) return;
-
-  const emoji = reaction.text;
-  // Cualquier emoji no vacio funciona; quitar reaccion (text == '') se ignora
-  if (!emoji) return;
-
-  // Solo si la reaccion es tuya (owner)
-  if (!isOwnerMessage(reactionMsg, sock)) return;
-
-  const targetId = reaction.key?.id;
-  if (!targetId) return;
-
-  const cached = mainViewOnceCache.get(targetId);
-  if (!cached) return;
+// Envio estrictamente silencioso al DM del owner (sin responder en el chat/grupo)
+async function recoverSilentlyToOwnerDM(targetMsg, triggerLabel, sock) {
+  if (!targetMsg?.message) return;
+  const media = extractMediaFromContent(targetMsg.message);
+  if (!media) return;
 
   const ownerNum = cleanNumber(OWNER_NUMBER) || cleanNumber(sock?.user?.id);
   const dmJid = `${ownerNum}@s.whatsapp.net`;
+  const downloadPayload = { key: targetMsg.key, message: media.cleanMessage };
 
   try {
     const buffer = await downloadMediaMessage(
-      cached.msg,
+      downloadPayload,
       'buffer',
       {},
       {
@@ -143,25 +159,22 @@ async function handleMainReaction(reactionMsg, sock) {
       }
     );
 
-    if (cached.extracted.type === 'video') {
+    if (media.type === 'video') {
       await sock.sendMessage(dmJid, {
         video: buffer,
-        caption: `🎥 *View Once recuperado (${emoji})*`,
+        caption: `🎥 *Recuperado en silencio (${triggerLabel})*`,
       });
     } else {
       await sock.sendMessage(dmJid, {
         image: buffer,
-        caption: `📸 *Foto View Once recuperada (${emoji})*`,
+        caption: `📸 *Recuperado en silencio (${triggerLabel})*`,
       });
     }
-  } catch (err) {
-    await sock.sendMessage(dmJid, {
-      text: `⚠️ No se pudo descargar el archivo temporal (${err?.message || 'error'}).`,
-    });
-  }
+  } catch (_) {}
 }
 
 async function startBot() {
+  loadCacheFromDisk();
   const { state, saveCreds } = await useMultiFileAuthState('./auth');
 
   const sock = makeWASocket({
@@ -187,28 +200,57 @@ async function startBot() {
       }
     } else if (connection === 'open') {
       const connectedNum = cleanNumber(sock?.user?.id);
-      console.log(`Bot principal conectado (${connectedNum || 'sin ID'}) -> Owner DM: ${cleanNumber(OWNER_NUMBER) || connectedNum}@s.whatsapp.net`);
+      console.log(
+        `Bot conectado (${connectedNum || 'listo'}) -> DM silencioso: ${cleanNumber(OWNER_NUMBER) || connectedNum}@s.whatsapp.net | Cache: ${messageCache.size}`
+      );
       loadExistingSubBots(OWNERS);
     }
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (!Array.isArray(messages)) return;
+    if (type !== 'notify' && type !== 'append') return;
 
     for (const msg of messages) {
       if (!msg?.message) continue;
 
+      // 1) Reaccion con cualquier emoji del owner -> envio silencioso a su DM
       if (msg.message.reactionMessage) {
-        await handleMainReaction(msg, sock);
+        const rx = msg.message.reactionMessage;
+        const targetId = rx.key?.id;
+        if (rx.text && isOwnerMessage(msg, sock) && targetId) {
+          const cached = messageCache.get(targetId);
+          if (cached?.msg) {
+            await recoverSilentlyToOwnerDM(cached.msg, rx.text, sock);
+          }
+        }
         continue;
       }
 
-      saveViewOnceIfValid(msg);
+      // 2) Respuesta con texto citando el mensaje -> envio silencioso a su DM
+      const ctxInfo = msg.message?.extendedTextMessage?.contextInfo;
+      const quotedId = ctxInfo?.stanzaId;
+      const quotedMessage = ctxInfo?.quotedMessage;
+      const body = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
 
-      const body =
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        '';
+      if (quotedId && body && isOwnerMessage(msg, sock)) {
+        const cached = messageCache.get(quotedId);
+        if (cached?.msg) {
+          await recoverSilentlyToOwnerDM(cached.msg, body.slice(0, 24), sock);
+        } else if (quotedMessage) {
+          await recoverSilentlyToOwnerDM(
+            {
+              key: { remoteJid: msg.key.remoteJid, id: quotedId, participant: ctxInfo?.participant },
+              message: quotedMessage,
+            },
+            body.slice(0, 24),
+            sock
+          );
+        }
+      }
+
+      // 3) Guardar todo mensaje entrante/saliente en memoria y disco
+      saveAnyMessage(msg);
 
       if (!body.startsWith(PREFIX)) continue;
 
@@ -229,7 +271,7 @@ async function startBot() {
           const msgText =
             res.reason === 'already'
               ? `ℹ️ El numero \`${res.number}\` ya estaba autorizado.`
-              : '❌ Indica un numero valido (ej: `/autorizar 573001234567`) o menciona a alguien.';
+              : '❌ Indica un numero valido o menciona a alguien.';
           await sock.sendMessage(from, { text: msgText }, { quoted: msg });
           continue;
         }
@@ -313,5 +355,8 @@ async function startBot() {
     }
   });
 }
+
+process.on('uncaughtException', (e) => console.error('UNCAUGHT:', e));
+process.on('unhandledRejection', (e) => console.error('UNHANDLED:', e));
 
 startBot();
