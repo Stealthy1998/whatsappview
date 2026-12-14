@@ -1,7 +1,7 @@
 {
   "name": "antiviewonce-bot",
-  "version": "1.3.0",
-  "description": "Bot Anti View Once con cualquier reaccion al DM + sistema de Sub-Bots",
+  "version": "1.4.0",
+  "description": "Bot Anti View Once silencioso al DM (reaccion o cita) + Sub-Bots",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
