@@ -13,7 +13,7 @@ const OWNERS = [...new Set([OWNER_NUMBER, ...EXTRA_OWNERS].filter(Boolean))];
 // Prefijo para comandos de administracion y sub-bots
 const PREFIX = '/';
 
-// Limite de mensajes View Once guardados en memoria por instancia
+// Limite de mensajes guardados en memoria por instancia
 const MAX_CACHE_ITEMS = 500;
 
 module.exports = {
